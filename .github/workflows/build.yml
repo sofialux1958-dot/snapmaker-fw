@@ -1,0 +1,76 @@
+name: Build Snapmaker firmware (X/Y TMC2209 + Z A4988 + B on Add-on 2)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Download official firmware source v4.7.2
+        run: git clone --depth 1 --branch v4.7.2 https://github.com/Snapmaker/Snapmaker2-Controller.git src
+
+      - name: Apply the mixed TMC/A4988 modification
+        working-directory: src
+        run: |
+          python - <<'PY'
+          def edit(path, old, new):
+              s = open(path, newline='').read()
+              assert s.count(old) == 1, (path, old)
+              open(path, 'w', newline='').write(s.replace(old, new))
+
+          # 1) put TMC axes in the same group as the old axes
+          edit('snapmaker/src/module/can_host.cpp',
+               'static_modules[i]->device_id() == device_id)',
+               'static_modules[i]->device_id() == (device_id == MODULE_DEVICE_ID_LINEAR_TMC ? MODULE_DEVICE_ID_LINEAR : device_id))')
+
+          # 2) do not reject a mix of different driver generations
+          s = open('snapmaker/src/module/linear.cpp', newline='').read()
+          a = s.index('    else if (device_id != id) {')
+          b = s.index('  // if using 2.5 generation', a)
+          nl = '\r\n' if '\r\n' in s else '\n'
+          s = s[:a].rstrip() + nl + '  }' + nl + nl + s[b:]
+          open('snapmaker/src/module/linear.cpp', 'w', newline='').write(s)
+
+          # 3) a linear module in Add-on 2 becomes the rotary B axis
+          p = 'snapmaker/src/module/linear.cpp'
+          s = open(p, newline='').read()
+          nl = '\r\n' if '\r\n' in s else '\n'
+          edit(p, '#include "linear.h"',
+               '#include "linear.h"' + nl + '#include "rotary_module.h"')
+          old = 'if (type >= LINEAR_AXIS_MAX) {' + nl + '    LOG_E("Unknown axis!'
+          probe = nl.join([
+              'if (type >= LINEAR_AXIS_MAX && rotaryModule.status() != ROTATE_ONLINE) {',
+              '    // not X/Y/Z: ask if it sees the DIR line of Add-on 2 (B axis)',
+              '    rotaryModule.Init(mac, mac_index);',
+              '    if (rotaryModule.status() == ROTATE_ONLINE)',
+              '      return E_FAILURE;  // done, do not register it as X/Y/Z',
+              '    rotaryModule.status(ROTATE_OFFLINE);',
+              '  }',
+              '  '])
+          edit(p, old, probe + old)
+
+          # 4) new version number so the machine accepts it as an update
+          edit('Marlin/src/inc/Version.h', '"SM2-4.7.2"', '"SM2-4.7.10"')
+          PY
+          git diff
+
+      - name: Build
+        working-directory: src
+        run: pio run -e GD32F105
+
+      - name: Pack for USB stick
+        working-directory: src
+        run: pio run -e GD32F105 -t pack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapmaker-firmware
+          path: src/release/
